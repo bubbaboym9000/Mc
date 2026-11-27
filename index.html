@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Voxel Sandbox</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #87ceeb;
+    font-family: sans-serif; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.45); color: white; font-size: 24px; cursor: pointer; z-index: 10;
+    text-align: center; padding: 20px; box-sizing: border-box;
+  }
+  #crosshair {
+    position: fixed; top: 50%; left: 50%; width: 12px; height: 12px;
+    margin: -6px 0 0 -6px; border: 2px solid white; border-radius: 50%;
+    box-sizing: border-box; pointer-events: none; mix-blend-mode: difference;
+  }
+  #hotbar {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; z-index: 5;
+  }
+  .slot {
+    width: min(88px, 14vw); min-width: 46px; padding: 6px 0 10px; text-align: center; color: white;
+    font-size: clamp(10px, 2.6vw, 13px); background: rgba(0,0,0,0.55);
+    border: 2px solid transparent; border-radius: 4px; line-height: 1.4; cursor: pointer;
+  }
+  .slot.active { border-color: #ffd54f; }
+  #help {
+    position: fixed; top: 10px; left: 10px; color: white; font-size: 13px;
+    background: rgba(0,0,0,0.4); padding: 8px 10px; border-radius: 4px; pointer-events: none; line-height: 1.5;
+  }
+  #mobile-ui { display: none; }
+  body.touch #mobile-ui { display: block; }
+  body.touch #help { display: none; }
+  #joyBase {
+    position: fixed; width: 120px; height: 120px; border-radius: 50%;
+    background: rgba(255,255,255,0.15); border: 2px solid rgba(255,255,255,0.4);
+    display: none; transform: translate(-50%, -50%); pointer-events: none; z-index: 4;
+  }
+  #joyKnob {
+    position: fixed; width: 50px; height: 50px; border-radius: 50%;
+    background: rgba(255,255,255,0.4); display: none; transform: translate(-50%, -50%);
+    pointer-events: none; z-index: 4;
+  }
+  .btn {
+    position: fixed; width: 76px; height: 76px; border-radius: 50%; color: white; font-size: 15px;
+    background: rgba(0,0,0,0.45); border: 2px solid rgba(255,255,255,0.5);
+    display: flex; align-items: center; justify-content: center; z-index: 5;
+  }
+  #jumpBtn { right: 20px; bottom: 150px; }
+  #placeBtn { right: 110px; bottom: 90px; }
+</style>
+</head>
+<body>
+<div id="overlay">Click or tap to play</div>
+<div id="crosshair"></div>
+<div id="help">
+  WASD: move &nbsp; Space: jump &nbsp; Mouse: look<br>
+  Left click: break &nbsp; Right click: place<br>
+  1-6: select block &nbsp; Esc: pause (auto-saves)
+</div>
+<div id="mobile-ui">
+  <div id="joyBase"></div>
+  <div id="joyKnob"></div>
+  <div class="btn" id="jumpBtn">Jump</div>
+  <div class="btn" id="placeBtn">Place</div>
+</div>
+<div id="hotbar"></div>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+if (isTouch) document.body.classList.add('touch');
+
+// ---------- Constants ----------
+const CS = 16;
+const H = 32;
+const RENDER = 3;
+const STORE_WORLD = 'voxel-world-v3';
+const STORE_INV = 'voxel-inv-v3';
+const EYE = 1.6, HALF_W = 0.3, PLAYER_H = 1.8;
+const GRAVITY = 25, JUMP_V = 8.5, SPEED = 5;
+
+// ---------- Textures and block types ----------
+function makeTexture(paint) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 16;
+  paint(c.getContext('2d'));
+  const t = new THREE.CanvasTexture(c);
+  t.magFilter = THREE.NearestFilter;
+  t.minFilter = THREE.NearestFilter;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function speckle(g, hex, amount, x0 = 0, y0 = 0, w = 16, h = 16) {
+  const r0 = (hex >> 16) & 255, g0 = (hex >> 8) & 255, b0 = hex & 255;
+  for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) {
+    const j = 1 + (Math.random() - 0.5) * amount;
+    const r = Math.max(0, Math.min(255, r0 * j)) | 0;
+    const gg = Math.max(0, Math.min(255, g0 * j)) | 0;
+    const b = Math.max(0, Math.min(255, b0 * j)) | 0;
+    g.fillStyle = `rgb(${r},${gg},${b})`;
+    g.fillRect(x, y, 1, 1);
+  }
+}
+
+const BLOCKS = [
+  null,
+  { name: 'Grass', color: 0x4f9a2f,
+    top: g => speckle(g, 0x4f9a2f, 0.2),
+    side: g => { speckle(g, 0x8b5a2b, 0.2); speckle(g, 0x4f9a2f, 0.2, 0, 0, 16, 4); },
+    bottom: g => speckle(g, 0x8b5a2b, 0.2) },
+  { name: 'Dirt', color: 0x8b5a2b, all: g => speckle(g, 0x8b5a2b, 0.25) },
+  { name: 'Stone', color: 0x7d7d7d, all: g => speckle(g, 0x7d7d7d, 0.3) },
+  { name: 'Wood', color: 0x6b4a2b,
+    side: g => { speckle(g, 0x6b4a2b, 0.25); g.fillStyle = 'rgba(0,0,0,0.2)';
+                 for (let x = 0; x < 16; x += 4) g.fillRect(x, 0, 1, 16); },
+    top: g => { speckle(g, 0x9c7a4b, 0.15); g.strokeStyle = 'rgba(80,50,20,0.7)';
+                g.strokeRect(3, 3, 10, 10); g.strokeRect(6, 6, 4, 4); },
+    bottom: g => speckle(g, 0x9c7a4b, 0.15) },
+  { name: 'Leaves', color: 0x2e7d32, all: g => speckle(g, 0x2e7d32, 0.4) },
+  { name: 'Planks', color: 0xb8895a,
+    all: g => { speckle(g, 0xb8895a, 0.12); g.fillStyle = 'rgba(0,0,0,0.2)';
+                for (let y = 0; y < 16; y += 4) g.fillRect(0, y, 16, 1); } },
+];
+
+const mats = BLOCKS.map(b => {
+  if (!b) return null;
+  const sideMat = new THREE.MeshLambertMaterial({ map: makeTexture(b.side || b.all) });
+  const topMat = new THREE.MeshLambertMaterial({ map: makeTexture(b.top || b.all) });
+  const botMat = new THREE.MeshLambertMaterial({ map: makeTexture(b.bottom || b.all) });
+  return [sideMat, sideMat, topMat, botMat, sideMat, sideMat];
+});
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 40, 90);
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 300);
+camera.rotation.order = 'YXZ';
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(50, 100, 30);
+scene.add(sun);
+
+const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+const dummy = new THREE.Object3D();
+
+// ---------- World data ----------
+const chunks = new Map();
+const key = (cx, cz) => cx + ',' + cz;
+
+let savedWorld = {};
+try { savedWorld = JSON.parse(localStorage.getItem(STORE_WORLD) || '{}'); } catch (e) {}
+
+let inv = Array(BLOCKS.length).fill(16);
+try {
+  const s = JSON.parse(localStorage.getItem(STORE_INV));
+  if (Array.isArray(s) && s.length === BLOCKS.length) inv = s;
+} catch (e) {}
+
+function encode(data) {
+  let s = '';
+  for (let i = 0; i < data.length; i++) s += String.fromCharCode(data[i]);
+  return btoa(s);
+}
+function decode(str) {
+  const bin = atob(str);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+function hash(x, z) {
+  let h = (Math.imul(x, 374761393) + Math.imul(z, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+function terrainHeight(wx, wz) {
+  const h = 10 + 4 * Math.sin(wx * 0.08) * Math.cos(wz * 0.07) + 2 * Math.sin((wx + wz) * 0.15);
+  return Math.max(3, Math.min(H - 8, Math.floor(h)));
+}
+
+function genChunk(cx, cz) {
+  const k = key(cx, cz);
+  if (savedWorld[k]) {
+    return { cx, cz, data: decode(savedWorld[k]), meshes: [], visible: true, dirty: true };
+  }
+  const data = new Uint8Array(CS * CS * H);
+  const place = (lx, ly, lz, t, onlyAir) => {
+    if (lx < 0 || lz < 0 || lx >= CS || lz >= CS || ly < 0 || ly >= H) return;
+    const i = lx + lz * CS + ly * CS * CS;
+    if (!onlyAir || data[i] === 0) data[i] = t;
+  };
+
+  for (let lx = 0; lx < CS; lx++) for (let lz = 0; lz < CS; lz++) {
+    const wx = cx * CS + lx, wz = cz * CS + lz;
+    const h = terrainHeight(wx, wz);
+    for (let y = 0; y <= h; y++) {
+      let t = 3;
+      if (y === h) t = 1;
+      else if (y > h - 4) t = 2;
+      place(lx, y, lz, t, false);
+    }
+  }
+
+  for (let rx = -2; rx < CS + 2; rx++) for (let rz = -2; rz < CS + 2; rz++) {
+    const wx = cx * CS + rx, wz = cz * CS + rz;
+    if (hash(wx, wz) > 0.03) continue;
+    const base = terrainHeight(wx, wz) + 1;
+    if (Math.abs(terrainHeight(wx, wz) - terrainHeight(wx + 3, wz)) > 2) continue;
+    for (let y = 0; y < 4; y++) place(rx, base + y, rz, 4, false);
+    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (let dy = 2; dy <= 3; dy++) {
+      if (Math.abs(dx) === 2 && Math.abs(dz) === 2) continue;
+      place(rx + dx, base + dy, rz + dz, 5, true);
+    }
+  }
+  return { cx, cz, data, meshes: [], visible: true, dirty: false };
+}
+
+function getBlock(wx, wy, wz) {
+  if (wy < 0) return 1;
+  if (wy >= H) return 0;
+  const cx = Math.floor(wx / CS), cz = Math.floor(wz / CS);
+  const ch = chunks.get(key(cx, cz));
+  if (!ch) return 1;
+  return ch.data[(wx - cx * CS) + (wz - cz * CS) * CS + wy * CS * CS];
+}
+
+function rebuildIfVisible(ch) { if (ch && ch.visible) rebuildChunk(ch); }
+
+function setBlock(wx, wy, wz, t) {
+  const cx = Math.floor(wx / CS), cz = Math.floor(wz / CS);
+  const ch = chunks.get(key(cx, cz));
+  if (!ch || wy < 0 || wy >= H) return;
+  const lx = wx - cx * CS, lz = wz - cz * CS;
+  ch.data[lx + lz * CS + wy * CS * CS] = t;
+  ch.dirty = true;
+  rebuildChunk(ch);
+  if (lx === 0) rebuildIfVisible(chunks.get(key(cx - 1, cz)));
+  if (lx === CS - 1) rebuildIfVisible(chunks.get(key(cx + 1, cz)));
+  if (lz === 0) rebuildIfVisible(chunks.get(key(cx, cz - 1)));
+  if (lz === CS - 1) rebuildIfVisible(chunks.get(key(cx, cz + 1)));
+}
+
+function isExposed(wx, y, wz) {
+  return getBlock(wx + 1, y, wz) === 0 || getBlock(wx - 1, y, wz) === 0 ||
+         getBlock(wx, y + 1, wz) === 0 || getBlock(wx, y - 1, wz) === 0 ||
+         getBlock(wx, y, wz + 1) === 0 || getBlock(wx, y, wz - 1) === 0;
+}
+
+function rebuildChunk(ch) {
+  for (const m of ch.meshes) { scene.remove(m); m.dispose(); }
+  ch.meshes = [];
+  const buckets = Array.from({ length: BLOCKS.length }, () => []);
+  const { cx, cz, data } = ch;
+  for (let y = 0; y < H; y++) for (let lz = 0; lz < CS; lz++) for (let lx = 0; lx < CS; lx++) {
+    const t = data[lx + lz * CS + y * CS * CS];
+    if (!t) continue;
+    const wx = cx * CS + lx, wz = cz * CS + lz;
+    if (isExposed(wx, y, wz)) buckets[t].push(wx, y, wz);
+  }
+  for (let t = 1; t < BLOCKS.length; t++) {
+    const arr = buckets[t];
+    const n = arr.length / 3;
+    if (!n) continue;
+    const mesh = new THREE.InstancedMesh(boxGeo, mats[t], n);
+    for (let i = 0; i < n; i++) {
+      dummy.position.set(arr[i * 3] + 0.5, arr[i * 3 + 1] + 0.5, arr[i * 3 + 2] + 0.5);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    scene.add(mesh);
+    ch.meshes.push(mesh);
+  }
+}
+
+function streamChunks(maxNew) {
+  const pcx = Math.floor(player.x / CS), pcz = Math.floor(player.z / CS);
+  let created = 0;
+  for (let dx = -RENDER; dx <= RENDER; dx++) for (let dz = -RENDER; dz <= RENDER; dz++) {
+    const cx = pcx + dx, cz = pcz + dz;
+    let ch = chunks.get(key(cx, cz));
+    if (!ch) {
+      if (created >= maxNew) continue;
+      ch = genChunk(cx, cz);
+      chunks.set(key(cx, cz), ch);
+      created++;
+      rebuildChunk(ch);
+      rebuildIfVisible(chunks.get(key(cx - 1, cz)));
+      rebuildIfVisible(chunks.get(key(cx + 1, cz)));
+      rebuildIfVisible(chunks.get(key(cx, cz - 1)));
+      rebuildIfVisible(chunks.get(key(cx, cz + 1)));
+    } else if (!ch.visible) {
+      ch.visible = true;
+      rebuildChunk(ch);
+    }
+  }
+  for (const ch of chunks.values()) {
+    if (ch.visible && (Math.abs(ch.cx - pcx) > RENDER + 1 || Math.abs(ch.cz - pcz) > RENDER + 1)) {
+      for (const m of ch.meshes) { scene.remove(m); m.dispose(); }
+      ch.meshes = [];
+      ch.visible = false;
+    }
+  }
+}
+
+// ---------- Saving ----------
+function saveAll() {
+  try {
+    const out = { ...savedWorld };
+    for (const ch of chunks.values()) {
+      if (ch.dirty) out[key(ch.cx, ch.cz)] = encode(ch.data);
+    }
+    savedWorld = out;
+    localStorage.setItem(STORE_WORLD, JSON.stringify(out));
+    localStorage.setItem(STORE_INV, JSON.stringify(inv));
+  } catch (e) {
+    console.warn('Save failed (storage may be full):', e);
+  }
+}
+setInterval(saveAll, 5000);
+addEventListener('beforeunload', saveAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveAll(); });
+
+// ---------- Player ----------
+const player = { x: 8.5, y: 0, z: 8.5, vy: 0, onGround: false };
+let yaw = 0, pitch = 0;
+
+for (let i = 0; i < 60; i++) streamChunks(100);
+let topY = H - 1;
+while (topY > 0 && getBlock(8, topY, 8) === 0) topY--;
+player.y = topY + 1;
+
+// ---------- Input ----------
+const keys = {};
+let playing = false;
+const overlay = document.getElementById('overlay');
+
+function startGame() {
+  playing = true;
+  overlay.style.display = 'none';
+}
+function stopGame() {
+  playing = false;
+  overlay.style.display = 'flex';
+  saveAll();
+}
+
+if (isTouch) {
+  overlay.addEventListener('click', startGame);
+  overlay.addEventListener('touchend', e => { e.preventDefault(); startGame(); }, { passive: false });
+} else {
+  overlay.addEventListener('click', () => renderer.domElement.requestPointerLock());
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement === renderer.domElement) startGame(); else stopGame();
+  });
+  document.addEventListener('mousemove', e => {
+    if (document.pointerLockElement !== renderer.domElement) return;
+    yaw -= e.movementX * 0.002;
+    pitch -= e.movementY * 0.002;
+    pitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, pitch));
+  });
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  const n = parseInt(e.key, 10);
+  if (n >= 1 && n <= BLOCKS.length - 1) selectSlot(n);
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+// ---------- Hotbar ----------
+let selected = 1;
+const hotbar = document.getElementById('hotbar');
+const slotEls = [];
+for (let i = 1; i < BLOCKS.length; i++) {
+  const el = document.createElement('div');
+  el.className = 'slot';
+  el.style.borderBottom = `6px solid #${BLOCKS[i].color.toString(16).padStart(6, '0')}`;
+  el.addEventListener('click', () => selectSlot(i));
+  el.addEventListener('touchend', e => { e.preventDefault(); selectSlot(i); }, { passive: false });
+  hotbar.appendChild(el);
+  slotEls[i] = el;
+}
+function selectSlot(i) { selected = i; updateHotbar(); }
+function updateHotbar() {
+  for (let i = 1; i < BLOCKS.length; i++) {
+    slotEls[i].innerHTML = `${i}. ${BLOCKS[i].name}<br>x${inv[i]}`;
+    slotEls[i].classList.toggle('active', i === selected);
+  }
+}
+updateHotbar();
+
+// ---------- Touch controls ----------
+const joyBase = document.getElementById('joyBase');
+const joyKnob = document.getElementById('joyKnob');
+const JOY_RADIUS = 60;
+const moveInput = { x: 0, y: 0 };
+let joyTouch = null, lookTouch = null;
+
+function isUI(el) { return !!el.closest('.btn, .slot'); }
+
+if (isTouch) {
+  const jumpBtn = document.getElementById('jumpBtn');
+  const placeBtn = document.getElementById('placeBtn');
+  jumpBtn.addEventListener('touchstart', e => { e.preventDefault(); keys.Space = true; }, { passive: false });
+  jumpBtn.addEventListener('touchend', e => { e.preventDefault(); keys.Space = false; }, { passive: false });
+  placeBtn.addEventListener('touchstart', e => { e.preventDefault(); placeBlock(); }, { passive: false });
+
+  addEventListener('touchstart', e => {
+    if (!playing) return;
+    for (const t of e.changedTouches) {
+      if (isUI(t.target)) continue;
+      if (t.clientX < innerWidth / 2 && !joyTouch) {
+        joyTouch = { id: t.identifier, ox: t.clientX, oy: t.clientY };
+        joyBase.style.display = joyKnob.style.display = 'block';
+        joyBase.style.left = joyKnob.style.left = t.clientX + 'px';
+        joyBase.style.top = joyKnob.style.top = t.clientY + 'px';
+      } else if (t.clientX >= innerWidth / 2 && !lookTouch) {
+        lookTouch = { id: t.identifier, x: t.clientX, y: t.clientY, sx: t.clientX, sy: t.clientY, time: performance.now() };
+      }
+    }
+  }, { passive: false });
+
+  addEventListener('touchmove', e => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (joyTouch && t.identifier === joyTouch.id) {
+        let dx = t.clientX - joyTouch.ox, dy = t.clientY - joyTouch.oy;
+        const len = Math.hypot(dx, dy);
+        const k = len > JOY_RADIUS ? JOY_RADIUS / len : 1;
+        dx *= k; dy *= k;
+        moveInput.x = dx / JOY_RADIUS;
+        moveInput.y = -dy / JOY_RADIUS;
+        joyKnob.style.left = (joyTouch.ox + dx) + 'px';
+        joyKnob.style.top = (joyTouch.oy + dy) + 'px';
+      } else if (lookTouch && t.identifier === lookTouch.id) {
+        yaw -= (t.clientX - lookTouch.x) * 0.005;
+        pitch -= (t.clientY - lookTouch.y) * 0.005;
+        pitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, pitch));
+        lookTouch.x = t.clientX; lookTouch.y = t.clientY;
+      }
+    }
+  }, { passive: false });
+
+  addEventListener('touchend', e => {
+    for (const t of e.changedTouches) {
+      if (joyTouch && t.identifier === joyTouch.id) {
+        joyTouch = null;
+        moveInput.x = moveInput.y = 0;
+        joyBase.style.display = joyKnob.style.display = 'none';
+      } else if (lookTouch && t.identifier === lookTouch.id) {
+        const moved = Math.hypot(t.clientX - lookTouch.sx, t.clientY - lookTouch.sy);
+        const quick = performance.now() - lookTouch.time < 300;
+        if (moved < 12 && quick) breakBlock();
+        lookTouch = null;
+      }
+    }
+  });
+  addEventListener('touchcancel', () => {
+    joyTouch = null; lookTouch = null;
+    moveInput.x = moveInput.y = 0;
+    joyBase.style.display = joyKnob.style.display = 'none';
+  });
+}
+
+// ---------- Physics ----------
+function collides(x, y, z) {
+  const x0 = Math.floor(x - HALF_W), x1 = Math.floor(x + HALF_W - 1e-6);
+  const y0 = Math.floor(y), y1 = Math.floor(y + PLAYER_H - 1e-6);
+  const z0 = Math.floor(z - HALF_W), z1 = Math.floor(z + HALF_W - 1e-6);
+  for (let bx = x0; bx <= x1; bx++) for (let by = y0; by <= y1; by++) for (let bz = z0; bz <= z1; bz++) {
+    if (getBlock(bx, by, bz) !== 0) return true;
+  }
+  return false;
+}
+
+function updatePlayer(dt) {
+  const fwd = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+  const rgt = { x: Math.cos(yaw), z: -Math.sin(yaw) };
+  let mx = 0, mz = 0;
+  if (keys.KeyW) { mx += fwd.x; mz += fwd.z; }
+  if (keys.KeyS) { mx -= fwd.x; mz -= fwd.z; }
+  if (keys.KeyD) { mx += rgt.x; mz += rgt.z; }
+  if (keys.KeyA) { mx -= rgt.x; mz -= rgt.z; }
+  mx += fwd.x * moveInput.y + rgt.x * moveInput.x;
+  mz += fwd.z * moveInput.y + rgt.z * moveInput.x;
+  const len = Math.hypot(mx, mz);
+  if (len > 1) { mx /= len; mz /= len; }
+  mx *= SPEED * dt; mz *= SPEED * dt;
+
+  player.vy -= GRAVITY * dt;
+  if (keys.Space && player.onGround) { player.vy = JUMP_V; player.onGround = false; }
+
+  player.x += mx;
+  if (collides(player.x, player.y, player.z)) player.x -= mx;
+  player.z += mz;
+  if (collides(player.x, player.y, player.z)) player.z -= mz;
+
+  const dy = player.vy * dt;
+  player.y += dy;
+  if (collides(player.x, player.y, player.z)) {
+    player.y -= dy;
+    if (player.vy < 0) player.onGround = true;
+    player.vy = 0;
+  } else {
+    player.onGround = false;
+  }
+  if (player.y < -20) { player.y = H; player.vy = 0; }
+
+  camera.position.set(player.x, player.y + EYE, player.z);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+}
+
+// ---------- Block interaction ----------
+function raycast(maxDist = 6) {
+  const origin = camera.position.clone();
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  let prev = null;
+  for (let d = 0; d < maxDist; d += 0.05) {
+    const x = Math.floor(origin.x + dir.x * d);
+    const y = Math.floor(origin.y + dir.y * d);
+    const z = Math.floor(origin.z + dir.z * d);
+    const t = getBlock(x, y, z);
+    if (t !== 0) return { hit: { x, y, z, t }, place: prev };
+    prev = { x, y, z };
+  }
+  return { hit: null, place: null };
+}
+
+function breakBlock() {
+  if (!playing) return;
+  const { hit } = raycast();
+  if (!hit) return;
+  setBlock(hit.x, hit.y, hit.z, 0);
+  inv[hit.t]++;
+  updateHotbar();
+}
+
+function placeBlock() {
+  if (!playing) return;
+  const { hit, place } = raycast();
+  if (!hit || !place) return;
+  if (inv[selected] <= 0) return;
+  const px = Math.floor(player.x), py = Math.floor(player.y), pz = Math.floor(player.z);
+  for (let dy = 0; dy < 2; dy++) {
+    if (place.x === px && place.y === py + dy && place.z === pz) return;
+  }
+  setBlock(place.x, place.y, place.z, selected);
+  inv[selected]--;
+  updateHotbar();
+}
+
+if (!isTouch) {
+  addEventListener('mousedown', e => {
+    if (!playing) return;
+    if (e.button === 0) breakBlock();
+    else if (e.button === 2) placeBlock();
+  });
+}
+addEventListener('contextmenu', e => e.preventDefault());
+
+// ---------- Main loop ----------
+let last = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (playing) updatePlayer(dt);
+  else camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  streamChunks(1);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
